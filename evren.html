@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Universe in your hand</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#020309;overflow:hidden;color:#dff6ff;font:16px/1.45 system-ui,"Segoe UI",Roboto,sans-serif}
+#gl{position:fixed;inset:0;width:100%;height:100%;touch-action:none;display:block}
+.bar{position:fixed;left:16px;top:16px;display:flex;gap:8px}
+button{font:inherit;color:inherit;background:#12203a;border:1px solid #2b4a75;border-radius:10px;min-height:44px;padding:0 14px;cursor:pointer}
+button:hover{background:#1a2f54}button:focus-visible{outline:2px solid #5ff;outline-offset:2px}
+button:disabled{opacity:.6;cursor:default}
+#prev{position:fixed;right:16px;top:16px;width:min(200px,34vw);border-radius:10px;border:1px solid #2b4a75;display:none}
+#msg{position:fixed;left:50%;bottom:52px;transform:translateX(-50%);width:min(92vw,520px);text-align:center;color:#a9c9dc;pointer-events:none;transition:opacity .6s}
+#dot{position:fixed;left:50%;bottom:22px;width:12px;height:12px;margin-left:-6px;border-radius:50%;border:2px solid #2fe08a}
+#dot.on{background:#2fe08a}
+body.clean .bar,body.clean #prev,body.clean #msg{display:none}
+</style></head><body>
+<canvas id="gl"></canvas>
+<div class="bar"><button id="cam"></button><button id="full"></button></div>
+<canvas id="prev" width="320" height="240"></canvas>
+<video id="vid" playsinline muted style="position:fixed;width:2px;height:2px;opacity:0;pointer-events:none"></video>
+<div id="msg" role="status"></div>
+<div id="dot"></div>
+<script>
+{
+/* ---------- AYARLAR ---------- */
+let N = Math.min(innerWidth, innerHeight) < 600 ? 15000 : 21000;  // parçacık sayısı (yavaş cihazda kendiliğinden azalır)
+const HOLD = 2.4;          // yıldızın kara deliğe çökmesi için yumrukta bekleme süresi (saniye)
+const POWER = 1.0;         // patlamanın gücü
+const SLOWMO = 0.45;       // patlama anındaki ağır çekim (1 = kapalı)
+/* ----------------------------- */
+const $ = id => document.getElementById(id), TR = (navigator.language || 'en').toLowerCase().startsWith('tr');
+const L = (tr, en) => TR ? tr : en;
+document.documentElement.lang = L('tr', 'en'); document.title = L('Avucunda evren', 'Universe in your hand');
+const CAMON = L('Kamerayı aç', 'Turn on camera'), CAMOFF = L('Kamerayı kapat', 'Turn off camera');
+$('cam').textContent = CAMON; $('full').textContent = L('Tam ekran', 'Full screen');
+const say = (t, hide) => { $('msg').textContent = t; $('msg').style.opacity = 1; clearTimeout(say.t); if (hide) say.t = setTimeout(() => $('msg').style.opacity = 0, hide); };
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x)), mix = (a, b, t) => a + (b - a) * t, ss = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
+say(L('Kamerayı aç ve elini göster. Kamerasız: basılı tut, sonra bırak.', 'Turn on the camera and show your hand. No camera: press and hold, then let go.'));
+
+/* ===== WebGL ===== */
+const cv = $('gl'), gl = cv.getContext('webgl2', {antialias: false, alpha: false, powerPreference: 'high-performance'});
+if (!gl) { say(L('Bu tarayıcı WebGL2 desteklemiyor. Güncel Chrome ile aç.', 'This browser has no WebGL2. Please use a current Chrome.')); throw Error('webgl2'); }
+const HDR = !!(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'));
+const prog = (vs, fs) => { const p = gl.createProgram(); for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+  const x = gl.createShader(t); gl.shaderSource(x, '#version 300 es\nprecision highp float;' + s); gl.compileShader(x);
+  if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(x)); gl.attachShader(p, x); }
+  gl.linkProgram(p); const u = {}; for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS) - 1; i >= 0; i--) { const n = gl.getActiveUniform(p, i).name; u[n] = gl.getUniformLocation(p, n); } return {p, u}; };
+
+/* Parçacık: konumdan geriye, hızı yönünde ışık izi. Kara deliğin arkasındakiler kütleçekimle bükülür. */
+const PART = prog(`
+layout(location=0) in vec2 q; layout(location=1) in vec3 P; layout(location=2) in vec3 V; layout(location=3) in vec3 r;
+uniform vec2 res; uniform vec3 view; uniform float fit,w,trail,gain,heat; uniform vec4 m; /* bulut, yıldız, kara delik, galaksi */
+out vec3 col; out vec2 e; out float asp;
+vec3 cam(vec3 v){ float c=cos(view.x),s=sin(view.x); v=vec3(c*v.x+s*v.z,v.y,-s*v.x+c*v.z);
+ c=cos(view.y);s=sin(view.y); v=vec3(v.x,c*v.y-s*v.z,s*v.y+c*v.z); c=cos(view.z);s=sin(view.z); return vec3(c*v.x-s*v.y,s*v.x+c*v.y,v.z); }
+vec2 scr(vec3 h,float side){ vec2 a=h.xy*6./max(6.-h.z,.5); float R=length(a)+1e-4,e2=m.z*.62*clamp(-h.z,0.,1.5); bool flip=r.z<.17&&m.z>.5&&side<0.;
+ if(flip) return -a/R*max(.545,.50+.09*R); if(e2<=0.) return a; float R1=(R+sqrt(R*R+4.*e2))*.5; return a*R1/R; }
+void main(){
+ vec3 h=cam(P),vv=cam(V),t=h-vv*trail; vec2 a=scr(h,h.z)*fit,b=scr(t,h.z)*fit; if(m.z>.3){ float ca=dot(a,b)/(length(a)*length(b)+1e-3); b=mix(a,b,smoothstep(-.1,.55,ca)); } vec2 d=a-b; float L=length(d),mx=fit*.9; if(L>mx){b=a-d*(mx/L);L=mx;}
+ vec2 u=L>.01?d/L:vec2(1,0); float W=w*(.55+1.1*r.x*r.x)*clamp(6./max(6.-h.z,.5),.6,2.6);
+ vec2 A=a+u*W*.5,B=b-u*W*.5; asp=(L+W)/W;
+ gl_Position=vec4((mix(B,A,q.x)+vec2(-u.y,u.x)*q.y*W*.5)/res*2.,0,1); e=q;
+ float R=length(P),D=length(P.xz);
+ vec3 neb=mix(mix(vec3(.10,.55,.75),vec3(.75,.16,.55),smoothstep(-.9,.9,P.x*.8+P.y+r.y-.5)),vec3(1.,.62,.32),smoothstep(.75,1.,r.y));
+ vec3 star=mix(vec3(1.,.93,.78),vec3(1.,.42,.10),smoothstep(.36,1.0,R+.12*r.y));
+ float dop=clamp(1.-vv.x*.42,.25,2.3);
+ vec3 hole=mix(vec3(1.,.86,.66),vec3(1.,.34,.07),smoothstep(.62,1.5,D))*dop*dop;
+ vec3 gal=mix(vec3(1.,.80,.52),mix(vec3(.30,.50,1.),vec3(.55,.80,1.),r.x),smoothstep(.12,.85,D+.2*r.y-.1)); if(r.y>.93) gal=vec3(1.,.28,.50)*1.3;
+ float ins=length(scr(h,h.z)); float vis=(r.z<.17?abs(m.z-.5)*2.:1.)*(1.-m.z*step(h.z,0.)*(1.-smoothstep(.49,.52,ins)));
+ col=neb*m.x*.62+star*m.y*(R<.47?.10:.75)+hole*m.z*.62+gal*m.w*.72;
+ col=mix(col,mix(vec3(1.,.36,.07),vec3(.55,.78,1.),smoothstep(1.5,7.,length(V)))*1.25,heat);
+ float tw=.8+.2*sin(r.z*90.+view.x*20.);
+ col*=gain*vis*tw*smoothstep(.6,1.8,6.-h.z)/(1.+L/(W*6.)); }`,
+`in vec3 col; in vec2 e; in float asp; out vec4 o; void main(){ float x=(e.x-.5)*asp, l=max(abs(x)-(asp-1.)*.5,0.)*2.; float d=l*l+e.y*e.y; if(d>1.)discard; o=vec4(col*(1.-d)*mix(.35,1.6,e.x),1); }`);
+const FULL = `out vec2 uv; void main(){ uv=vec2(gl_VertexID&1,gl_VertexID>>1)*2.; gl_Position=vec4(uv*2.-1.,0,1); }`;
+const BLUR = prog(FULL, `in vec2 uv; uniform sampler2D t; uniform vec2 d; out vec4 o; void main(){ vec3 c=texture(t,uv).rgb*.227;
+ c+=(texture(t,uv+d*1.385).rgb+texture(t,uv-d*1.385).rgb)*.316+(texture(t,uv+d*3.231).rgb+texture(t,uv-d*3.231).rgb)*.0703; o=vec4(c,1); }`);
+const NOISE = `float H(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float n2(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(H(i),H(i+vec2(1,0)),f.x),mix(H(i+vec2(0,1)),H(i+vec2(1,1)),f.x),f.y); }
+float fbm(vec2 p){ float a=.5,s=0.; for(int i=0;i<5;i++){ s+=a*n2(p); p=mat2(1.6,1.2,-1.2,1.6)*p+3.1; a*=.5; } return s; }`;
+/* Gaz: çeyrek çözünürlükte, yumuşak */
+const GAS = prog(FULL, NOISE + `in vec2 uv; uniform vec2 ext; uniform float T,neb,rad,rem,remR,gal; out vec4 o;
+ void main(){ vec2 p=(uv-.5)*ext; float R=length(p),an=T*.03; vec2 s=p/max(rad,.25); float sw=(1.-min(rad,1.))*3.5*exp(-R); s=mat2(cos(sw+an),sin(sw+an),-sin(sw+an),cos(sw+an))*s;
+ vec2 w=vec2(fbm(s*1.3+T*.04),fbm(s*1.3+7.-T*.03)); float f=fbm(s*1.6+w*2.2),g=fbm(s*2.3-w*1.7+4.);
+ float den=smoothstep(.38,.85,f)*exp(-dot(s,s)*.42);
+ vec3 c=mix(vec3(.03,.22,.38),vec3(.42,.07,.32),smoothstep(.3,.7,g+s.x*.12))*den*1.5+vec3(.9,.42,.18)*pow(den,3.)*1.1;
+ c*=neb/mix(.5,1.,min(rad,1.));
+ float rg=exp(-pow((R-remR)/(.35+remR*.28),2.))*smoothstep(.32,.8,fbm(p*1.5/(.4+remR*.35)+w)); c+=mix(vec3(1.,.40,.12),vec3(.12,.42,.85),smoothstep(-.4,.5,R-remR))*rg*rem;
+ o=vec4(c+vec3(.02,.03,.08)*gal*exp(-R*R*.35)*(.4+f),1); }`);
+const COMP = prog(FULL, NOISE + `in vec2 uv; uniform sampler2D S,G,B1,B2; uniform vec2 res,shake,drift; uniform float fit,T,star,hole,flash,shk,shkA,gal,heat,sr; out vec4 o;
+ vec3 sky(vec2 p){ vec3 c=vec3(0); for(int k=0;k<3;k++){ float z=5.+float(k)*5.; vec2 g=p*z+drift*(3.-float(k))+float(k)*17.3,i=floor(g); float h=H(i); vec2 f=fract(g)-.5-(vec2(H(i+3.1),H(i+8.7))-.5)*.7;
+  float b=step(.80,h)*pow(fract(h*57.),5.); float s=res.y>900.?.05:.075; c+=mix(vec3(.65,.78,1.),vec3(1.,.82,.62),fract(h*91.))*b*1.3*smoothstep(s*(.5+b),0.,length(f))*(.75+.25*sin(T*(1.+h*3.)+h*80.)); } return c; }
+ void main(){ vec2 p=(gl_FragCoord.xy-.5*res)/fit+shake; float R=length(p)+1e-4; vec2 d=p/R;
+ float wv=exp(-pow((R-shk)*3.2,2.))*shkA; vec2 off=-d*wv*.10; vec2 pb=p+off*2.-d*hole*.62/max(R,.3); vec2 q=uv+(shake+off)*fit/res;
+ vec3 bg=sky(pb)*(1.-.6*star)+texture(G,uv+(pb-p+shake)*fit/res).rgb;
+ float in_=smoothstep(.485,.515,R); bg*=mix(1.,in_,hole);
+ vec3 bl=texture(B1,q).rgb*.55+texture(B2,q).rgb*(.75+.9*gal); bl*=mix(1.,mix(.22,1.,in_),hole)*(1.-.6*heat);
+ vec3 c=bg+texture(S,q).rgb+bl;
+ float fl=fbm(vec2(atan(p.y,p.x)*2.5+T*.15,R*3.-T*.6)); float sp=.75+.5*fl;
+ c+=star*vec3(1.,.50,.18)*.045/(R*R+.05)*sp;
+ float q0=R/sr; if(q0<1.&&star>.01){ float z=sqrt(1.-q0*q0); vec2 sp2=p/sr/(.55+z)*2.6; vec2 w=vec2(fbm(sp2+T*.22),fbm(sp2+9.-T*.19)); float g=fbm(sp2*1.7+w*2.4+T*.1);
+  vec3 sf=mix(vec3(.85,.16,.02),vec3(1.,.62,.20),smoothstep(.28,.55,g)); sf=mix(sf,vec3(1.,.95,.78),smoothstep(.50,.78,g))*(.45+1.1*z)*1.7; c=mix(c,sf+bl*.35+texture(S,q).rgb*.5,star*smoothstep(1.,.95,q0)); }
+ float ph=exp(-pow((R-.525)/.012,2.)); c+=hole*vec3(1.,.82,.58)*ph*(1.3-.7*d.x);
+ c+=gal*vec3(1.,.78,.5)*.016/(R*R+.02);
+ c+=wv*vec3(.35,.6,1.)*.28; c+=heat*(vec3(.70,.85,1.)*.030/(R*R+.006)+vec3(1.,.50,.20)*.10/(R*R+.25)); c+=flash*(vec3(1.,.93,.85)*(.06+2.6*exp(-R*R*1.1))+vec3(1.,.50,.20)*.28*exp(-R*.9)+vec3(1.,.8,.6)*.10/(abs(p.y)*9.+.12)*exp(-abs(p.x)*.35));
+ c=1.-exp(-c*1.25); c=pow(c,vec3(.94)); c*=1.-.28*smoothstep(.5,1.4,length((uv-.5)*1.6)); c+=(H(gl_FragCoord.xy+fract(T))-.5)/200.; o=vec4(c,1); }`);
+
+/* Hedef dokular */
+const tex = (w, h) => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  if (HDR) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null); else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); return {t, f, w, h}; };
+let dpr = 1, maxDpr = 1.75, T0 = [];
+const size = () => { dpr = Math.min(devicePixelRatio || 1, maxDpr); const w = cv.width = Math.max(2, Math.round(innerWidth * dpr)), h = cv.height = Math.max(2, Math.round(innerHeight * dpr));
+  for (const x of T0) { gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); } const q = k => tex(Math.ceil(w / k), Math.ceil(h / k)); T0 = [tex(w, h), q(4), q(4), q(12), q(12), q(4)]; };
+addEventListener('resize', size); size();
+
+/* ===== Parçacıklar ===== */
+const rnd = Math.random, gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(6.2832 * rnd()), F = () => new Float32Array(N);
+const X = new Float32Array(N * 6), seed = new Float32Array(N * 3);
+const nx = F(), ny = F(), nz = F(), sx = F(), sy = F(), sz = F(), hr = F(), ha = F(), hy = F(), hw = F(), gx = F(), gy = F(), gz = F(), lag = F(), kick = F();
+{ const fil = []; for (let f = 0; f < 34; f++) { let x = gauss() * .55, y = gauss() * .36, z = gauss() * .5, a = rnd() * 6.28, b = gauss() * .4; const l = []; for (let k = 0; k < 22; k++) { l.push([x, y, z]); a += gauss() * .35; b += gauss() * .18; x += Math.cos(a) * .065; y += Math.sin(b) * .06; z += Math.sin(a) * .065; } fil.push(l); }
+  for (let i = 0; i < N; i++) {
+    const l = fil[Math.floor(rnd() * rnd() * fil.length)], c = l[Math.floor(rnd() * l.length)], s = rnd() < .35 ? .30 : .05 + .05 * rnd();
+    nx[i] = c[0] + gauss() * s; ny[i] = c[1] + gauss() * s * .8; nz[i] = c[2] + gauss() * s;
+    const u = 2 * rnd() - 1, a = rnd() * 6.2832, m = Math.sqrt(1 - u * u), pr = rnd() < .10, R = pr ? .46 + Math.pow(rnd(), 2.2) * .55 : .36 + .07 * rnd();
+    sx[i] = m * Math.cos(a) * R; sy[i] = u * R; sz[i] = m * Math.sin(a) * R;
+    hr[i] = .64 + 1.25 * Math.pow(rnd(), 1.7); ha[i] = rnd() * 6.2832; hy[i] = gauss() * .012 * hr[i]; hw[i] = 2.5 / Math.pow(hr[i], 1.5);
+    const bulge = rnd() < .17;
+    if (bulge) { const R = Math.abs(gauss()) * .17; gx[i] = m * Math.cos(a) * R; gy[i] = u * R * .7; gz[i] = m * Math.sin(a) * R; }
+    else { const R = .14 + 1.45 * Math.pow(rnd(), .8) + Math.abs(gauss()) * .16, arm = (rnd() < .82 ? Math.floor(rnd() * 2) * Math.PI : Math.floor(rnd() * 2) * Math.PI + 1.57), sp = gauss() * (.17 + .10 / R) * (rnd() < .25 ? 2.4 : 1), t = arm - Math.log(R / .14) * 1.95 + sp; gx[i] = Math.cos(t) * R; gz[i] = Math.sin(t) * R; gy[i] = gauss() * .028 * (1.3 - R * .4); }
+    lag[i] = .6 + .8 * rnd(); kick[i] = rnd(); seed.set([rnd(), rnd(), rnd()], i * 3);
+    X[i * 6] = nx[i] * 1.6; X[i * 6 + 1] = ny[i] * 1.6; X[i * 6 + 2] = nz[i] * 1.6;
+  } }
+const vao = gl.createVertexArray(), noVao = gl.createVertexArray(); gl.bindVertexArray(vao);
+const at = (l, n, st, o, d) => { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, st, o); gl.vertexAttribDivisor(l, d); };
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,-1,1,-1,0,1,1,1]), gl.STATIC_DRAW); at(0, 2, 0, 0, 0);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, seed, gl.STATIC_DRAW); at(3, 3, 0, 0, 1);
+const dyn = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, dyn); gl.bufferData(gl.ARRAY_BUFFER, X.byteLength, gl.DYNAMIC_DRAW); at(1, 3, 24, 0, 1); at(2, 3, 24, 12, 1);
+
+/* ===== Hikâye ===== */
+const CLOUD = 0, STAR = 1, HOLE = 2, NOVA = 3, GALAXY = 4;
+let mode = CLOUD, tm = 0, openT = 1, open = 1, seen = -1e9, touching = false, last = performance.now(), T = 0;
+let freed = -1e9, frame1 = 1, starR = .4;
+let yawT = 0, pitchT = 0, rollT = 0, yaw = 0, pitch = .2, roll = 0, spin = 0, orbit = 0, power = 1, cycles = 0, n = N, avg = 16, cnt = 0;
+const m = [1, 0, 0, 0]; let heat = 0, flash = 0, shk = 9, shkA = 0, rem = 0, remR = 0, quake = 0, rad = 1;
+const go = k => { mode = k; tm = 0; if (k === NOVA) boom(); if (k === GALAXY) cycles++; hint(); };
+const hint = () => { if (cycles > 2) return; const t = [L('Avucunu yavaşça kapat.', 'Slowly close your hand.'), L('Bir yıldız doğdu. Yumruğunu sıkılı tut…', 'A star is born. Keep your fist closed…'), L('Kara delik! Şimdi elini birden aç.', 'A black hole! Now open your hand, fast.'), '', L('Elini çevir, galaksi de dönsün. Yeniden başlamak için avucunu kapat.', 'Tilt your hand to turn the galaxy. Close it to start again.')][mode]; if (t) say(t, mode === GALAXY ? 7000 : 5000); else $('msg').style.opacity = 0; };
+function boom() {
+  flash = 1.25 * Math.min(power, 1.15); shk = .2; shkA = 1; rem = 1.1; remR = .25; heat = 1; quake = 1;
+  for (let i = 0; i < N; i++) { const j = i * 6; let x = X[j] + gauss() * .08, y = X[j + 1] + gauss() * .16, z = X[j + 2] + gauss() * .08; const l = Math.hypot(x, y, z) + 1e-4, s = (.12 + 9.5 * Math.pow(kick[i], 2.1)) * power * POWER;
+    if (kick[i] > .86 && power > 1) { const g = y > 0 ? 1 : -1; x = gauss() * .09; z = gauss() * .09; y = g; X[j + 3] = x * s; X[j + 4] = y * s; X[j + 5] = z * s; continue; }
+    X[j + 3] = x / l * s; X[j + 4] = y / l * s * .8; X[j + 5] = z / l * s; }
+}
+function step(dt) {
+  const c = Math.cos(spin), s = Math.sin(spin), o = ss(.1, .95, open), t = T;
+  let k, d, sw = 0, sc = 1;
+  if (mode === CLOUD) { sc = mix(.30, 1.12, o); k = mix(6, 2.2, o); d = 2.6; sw = (1 - o) * 1.6 + .10; }
+  else if (mode === STAR) { k = 5 + 16 * ss(.2, 1.2, tm); d = 4.4; sw = 2.6 * (1 - ss(.5, 1.6, tm)) + .5; sc = 1 - .28 * ss(HOLD * .55, HOLD, tm) + .015 * Math.sin(t * 9); }
+  else if (mode === HOLE) { k = 4 + 10 * ss(0, 1.5, tm); d = 4.2; }
+  else if (mode === NOVA) { k = 0; d = .75; }
+  else { sc = mix(.45, 1, o); k = .15 + 4.5 * ss(.2, 3.2, tm); d = .9 + 2.4 * ss(0, 2.5, tm); sw = .55; }
+  for (let i = 0, j = 0; i < n; i++, j += 6) {
+    let x = X[j], y = X[j + 1], z = X[j + 2], vx = X[j + 3], vy = X[j + 4], vz = X[j + 5], tx, ty, tz, wx = 0, wy = 0, wz = 0; const g = lag[i];
+    if (mode === HOLE) { const a = ha[i] + orbit * hw[i], r = hr[i], ca = Math.cos(a), sa = Math.sin(a); tx = ca * r; tz = -sa * r; ty = hy[i]; const v = r * hw[i]; wx = -sa * v; wz = -ca * v; }
+    else if (mode === NOVA) { tx = ty = tz = 0; }
+    else {
+      let ax, az; if (mode === CLOUD) { ax = nx[i]; ty = ny[i] * sc + .05 * Math.sin(t * .5 + ax * 4); az = nz[i]; } else if (mode === STAR) { const b = 1 + .05 * Math.sin(t * 3 + sx[i] * 14 + sy[i] * 11); ax = sx[i] * b; ty = sy[i] * b * sc; az = sz[i] * b; } else { ax = gx[i]; ty = gy[i] * sc; az = gz[i]; }
+      tx = (c * ax + s * az) * sc; tz = (-s * ax + c * az) * sc;
+      const r = Math.sqrt(x * x + z * z) + .25, w = sw / r; wx = z * w; wz = -x * w;
+    }
+    const kk = k * g, e = Math.exp(-d * dt);
+    vx = wx + (vx - wx) * e + (tx - x) * kk * dt; vy = vy * e + (ty - y) * kk * dt; vz = wz + (vz - wz) * e + (tz - z) * kk * dt;
+    X[j] = x + vx * dt; X[j + 1] = y + vy * dt; X[j + 2] = z + vz * dt; X[j + 3] = vx; X[j + 4] = vy; X[j + 5] = vz;
+  }
+}
+function frame(now) {
+  const raw = now - last; last = now; let dt = Math.min(.05, raw / 1000);
+  if (!document.hidden && raw < 400) { avg += (raw - avg) * .04; if (++cnt > 90 && avg > 27 && location.hash !== '#hq') { cnt = 0; if (n > 9000) n = Math.floor(n * .78); else if (maxDpr > 1) { maxDpr = Math.max(1, maxDpr - .4); size(); } } }
+  const hand = now - seen < 700, on = hand || touching, gone = now - Math.max(seen, freed) > 2500 && !touching;
+  $('dot').classList.toggle('on', on);
+  open += (openT - open) * Math.min(1, dt * 11); tm += dt;
+  if (mode === CLOUD) { if (on && open < .26) go(STAR); if (gone) openT = 1; }
+  else if (mode === STAR) { if (open > .6) { power = .8; go(tm > .7 ? NOVA : CLOUD); } else if (gone) { openT = 1; go(CLOUD); } else if (tm > HOLD) go(HOLE); }
+  else if (mode === HOLE) { if (open > .6) { power = 1.25; go(NOVA); } else if (gone) { openT = 1; go(CLOUD); } }
+  else if (mode === NOVA) { if (tm > 1.5) go(GALAXY); }
+  else { if (on && open < .26 && tm > 1.5) go(STAR); if (gone) openT = 1; if (gone && tm > 40) go(CLOUD); }
+  if (mode === NOVA && tm > .12 && tm < 1.15) dt *= SLOWMO;
+  T += dt; spin += dt * [.10, .9, 0, .2, .16][mode]; orbit += dt;
+  const f = r => Math.min(1, dt * r);
+  const W = [mode === CLOUD, mode === STAR, mode === HOLE, mode === GALAXY || mode === NOVA]; for (let i = 0; i < 4; i++) m[i] += ((W[i] ? 1 : 0) - m[i]) * f(mode === NOVA ? 8 : mode === HOLE ? 2.6 : 2.2);
+  heat *= Math.exp(-dt * (tm < 1 ? .5 : 1.2)); flash *= Math.exp(-dt * 4.5); shk += dt * 5.2; shkA *= Math.exp(-dt * 1.7); rem *= Math.exp(-dt * .55); remR += dt * 2.3 / (1 + remR * .9); quake *= Math.exp(-dt * 3.2);
+  rad += ((mode === CLOUD ? mix(.30, 1.15, ss(.1, .95, open)) : .22) - rad) * f(4);
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches, build = mode === STAR ? ss(HOLD * .5, HOLD, tm) * .012 : mode === HOLE ? .004 : 0, sk = still ? 0 : quake * .07 + build;
+  const base = [.22, .22, .15, .55, .78][mode];
+  yaw += (yawT * .7 - yaw) * f(3); pitch += ((mode === HOLE ? clamp(base + pitchT * .4, .10, .5) : base + pitchT * .75) - pitch) * f(mode === GALAXY ? 1.6 : 2.6); roll += (rollT + (mode === HOLE ? -.16 : mode === GALAXY ? -.22 : 0) - roll) * f(3);
+  step(dt);
+
+  const w = cv.width, h = cv.height, fit = (frame1 += ((w < h && mode >= HOLE && mode !== NOVA ? .76 : 1) - frame1) * f(2)) * Math.min(h * .36, w * .46), [S, G, H2, B, C, A1] = T0, u = PART.u;
+  const pass = (p, t) => { gl.useProgram(p.p); gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.f : null); gl.viewport(0, 0, t ? t.w : w, t ? t.h : h); }, bind = (k, t) => { gl.activeTexture(gl.TEXTURE0 + k); gl.bindTexture(gl.TEXTURE_2D, t.t); };
+  pass(PART, S); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dyn); gl.bufferSubData(gl.ARRAY_BUFFER, 0, X, 0, n * 6);
+  gl.uniform2f(u.res, w, h); gl.uniform3f(u.view, yaw, pitch, roll); gl.uniform1f(u.fit, fit); gl.uniform1f(u.w, Math.max(1.7, fit * .0105) * (1 - .22 * m[3] * (1 - heat))); gl.uniform1f(u.trail, mode === NOVA ? .10 : .045); gl.uniform1f(u.gain, Math.min(2, 18000 / n)); gl.uniform1f(u.heat, heat); gl.uniform4fv(u.m, m);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n); gl.disable(gl.BLEND); gl.bindVertexArray(noVao);
+  const tri = () => gl.drawArrays(gl.TRIANGLES, 0, 3), blur = (a, b, dx, dy) => { pass(BLUR, b); bind(0, a); gl.uniform1i(BLUR.u.t, 0); gl.uniform2f(BLUR.u.d, dx / a.w, dy / a.h); tri(); };
+  blur(S, G, 2.6, 0); blur(G, H2, 0, 1); blur(H2, G, 1, 0); blur(G, B, 1.5, 0); blur(B, C, 0, 1.3); blur(C, B, 1.8, 0); blur(B, C, 0, 1.8);
+  pass(GAS, A1); const g = GAS.u; gl.uniform2f(g.ext, w / fit, h / fit); gl.uniform1f(g.T, T); gl.uniform1f(g.neb, m[0]); gl.uniform1f(g.rad, rad); gl.uniform1f(g.rem, rem); gl.uniform1f(g.remR, remR); gl.uniform1f(g.gal, m[3]); tri();
+  pass(COMP, null); const v = COMP.u; [[v.S, S], [v.G, A1], [v.B1, G], [v.B2, C]].forEach(([l, t], i) => { bind(i, t); gl.uniform1i(l, i); });
+  gl.uniform2f(v.res, w, h); gl.uniform2f(v.shake, (rnd() - .5) * sk, (rnd() - .5) * sk); gl.uniform2f(v.drift, yaw * .12 + T * .004, pitch * .12); gl.uniform1f(v.fit, fit); gl.uniform1f(v.T, T);
+  gl.uniform1f(v.star, m[1] * ss(.15, .9, mode === STAR ? tm : 1)); gl.uniform1f(v.hole, m[2]); gl.uniform1f(v.flash, still ? flash * .35 : flash); gl.uniform1f(v.shk, shk); gl.uniform1f(v.shkA, shkA); gl.uniform1f(v.gal, m[3] * (1 - heat)); gl.uniform1f(v.heat, heat); starR += ((mode === STAR ? .47 * (1 - .28 * ss(HOLD * .55, HOLD, tm)) * ss(0, 1.1, tm) : mode === HOLE ? .02 : starR) - starR) * f(8); gl.uniform1f(v.sr, Math.max(.02, starR)); tri();
+  window.__state = {mode, open: +open.toFixed(2), tm: +tm.toFixed(2), hand, n};
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* Fare / dokunma: basılı tut = sıkıştır, bırak = patlat, sürükle = çevir */
+let pid = null; const aim = e => { yawT = (e.clientX / innerWidth - .5) * 2; pitchT = (e.clientY / innerHeight - .5) * 1.4; };
+cv.addEventListener('pointerdown', e => { if (pid !== null) return; pid = e.pointerId; cv.setPointerCapture(pid); touching = true; openT = 0; aim(e); });
+cv.addEventListener('pointermove', e => { if (e.pointerId === pid || (e.pointerType === 'mouse' && performance.now() - seen > 700)) aim(e); });
+for (const t of ['pointerup', 'pointercancel']) cv.addEventListener(t, e => { if (e.pointerId !== pid) return; pid = null; touching = false; openT = 1; freed = performance.now(); });
+
+/* ===== El takibi: MediaPipe Hands. Görüntü cihazdan çıkmaz. ===== */
+const PKG = '@mediapipe/hands@0.4.1675469240/';
+const SOURCES = ['https://cdn.jsdelivr.net/npm/' + PKG, 'https://unpkg.com/' + PKG];
+if (location.protocol !== 'file:') SOURCES.unshift(new URL('hands/', location.href).href);   // önce yandaki "hands" klasörü
+const FILES = [['hands.js', 46], ['hands.binarypb', 1], ['hands_solution_packed_assets_loader.js', 8], ['hands_solution_simd_wasm_bin.js', 276], ['hands_solution_packed_assets.data', 4327], ['hand_landmark_full.tflite', 5479], ['hands_solution_simd_wasm_bin.wasm', 6026]];
+const TOTAL = FILES.reduce((a, f) => a + f[1], 0) * 1000;
+async function download(base) {          // dosyaları önbelleğe alır, yüzdeyi gösterir
+  let got = 0;
+  for (const [f] of FILES) {
+    const ac = new AbortController(); let t = setTimeout(() => ac.abort(), 15000);
+    try {
+      const res = await fetch(base + f, {signal: ac.signal}); if (!res.ok) throw Error(f + ' (' + res.status + ')');
+      const rd = res.body.getReader();
+      for (;;) { const {done, value} = await rd.read(); if (done) break; got += value.length; clearTimeout(t); t = setTimeout(() => ac.abort(), 15000);
+        say(L('El takibi yükleniyor: %', 'Loading hand tracking: %') + Math.min(99, Math.round(got / TOTAL * 100))); }
+    } catch (e) { throw Error(ac.signal.aborted ? f + ' (zaman aşımı)' : /\(\d+\)/.test(e.message) ? e.message : f + ' (bağlantı yok)'); }
+    finally { clearTimeout(t); }
+  }
+}
+async function prepare() {
+  const errs = [];
+  for (const base of SOURCES) {
+    try { await download(base); } catch (e) { console.warn(base, e); errs.push(new URL(base).hostname + ': ' + e.message); continue; }
+    if (!window.Hands) await load(base + 'hands.js');
+    const h = new Hands({locateFile: f => base + f});
+    h.setOptions({maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .6, minTrackingConfidence: .5});
+    h.onResults(onHands); say(L('El takibi başlatılıyor…', 'Starting hand tracking…'));
+    await Promise.race([h.initialize(), new Promise((_, no) => setTimeout(() => no(Error('başlatma zaman aşımı')), 60000))]);
+    return h;
+  }
+  throw Error(errs.join(' | '));
+}
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const vid = $('vid'), pv = $('prev'), px = pv.getContext('2d');
+let hands, stream, running = false; const ok3 = [];   // son 5 ölçümün ortancası: titremeyi eler
+function onHands(res) {
+  if (!running) return;
+  const W = pv.width, H = pv.height, l = res.multiHandLandmarks && res.multiHandLandmarks[0];
+  px.save(); px.translate(W, 0); px.scale(-1, 1); px.drawImage(res.image, 0, 0, W, H);
+  if (l) {
+    px.strokeStyle = '#9fc4ff'; px.lineWidth = 3; px.beginPath();
+    for (const [a, b] of BONES) { px.moveTo(l[a].x * W, l[a].y * H); px.lineTo(l[b].x * W, l[b].y * H); } px.stroke();
+    const asp = vid.videoWidth / vid.videoHeight, d = (a, b) => Math.hypot((l[a].x - l[b].x) * asp, l[a].y - l[b].y);
+    const palm = Math.max(d(0, 9), d(5, 17) * 1.4, .02), tips = (d(8, 0) + d(12, 0) + d(16, 0) + d(20, 0)) / 4 / palm;
+    if (!touching) {
+      ok3.push(clamp((tips - 1.08) / .60, 0, 1) * ss(.18, .42, d(4, 8) / palm)); if (ok3.length > 5) ok3.shift(); openT = [...ok3].sort((a, b) => a - b)[ok3.length >> 1];           // yumruk ya da parmak uçları birleşik = kapalı
+      yawT = (.5 - l[9].x) * 2; pitchT = (l[9].y - .5) * 1.4;
+      const a = Math.atan2(-(l[9].x - l[0].x) * asp, -(l[9].y - l[0].y)); if (openT > .4) rollT = clamp(-a, -1.1, 1.1) * .8;   // eli yana yatırınca galaksi de yatar
+    }
+    if (performance.now() - seen > 3000) hint();
+    seen = performance.now();
+  }
+  px.restore();
+}
+const load = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.crossOrigin = 'anonymous'; s.onload = ok; s.onerror = () => { s.remove(); no(Error('cdn')); }; document.head.append(s); });
+async function loop() {
+  while (running) {
+    if (vid.readyState >= 2) await hands.send({image: vid});
+    await new Promise(r => setTimeout(r, 8));
+  }
+}
+function stop() { running = false; if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; pv.style.display = 'none'; $('cam').textContent = CAMON; }
+$('cam').onclick = async () => {
+  if (running) { stop(); say(L('Kamera kapandı.', 'Camera is off.'), 2500); return; }
+  const b = $('cam'); b.disabled = true;
+  try {
+    if (!navigator.mediaDevices || !isSecureContext) throw Error('secure');
+    if (window.top !== window) throw Error('frame');
+    say(L('Kamera izni bekleniyor…', 'Waiting for camera permission…'));
+    stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'user', width: {ideal: 640}, height: {ideal: 480}}, audio: false});
+    vid.srcObject = stream; await vid.play();
+    if (!hands) hands = await prepare();
+    running = true; pv.height = Math.round(pv.width * vid.videoHeight / vid.videoWidth); pv.style.display = 'block';
+    b.textContent = CAMOFF; say(L('Elini kameraya göster.', 'Show your hand to the camera.'));
+    loop().catch(e => { console.error(e); stop(); say(L('El takibi durdu. Kamerayı yeniden aç.', 'Hand tracking stopped. Turn the camera on again.')); });
+  } catch (e) {
+    console.error(e); stop();
+    const local = location.protocol !== 'https:' && location.hostname !== 'localhost';
+    say(e.message === 'frame' ? L('Önizleme içinde kamera çalışmaz. Sayfayı tarayıcıda kendi sekmesinde aç.', 'The camera cannot run inside a preview. Open the page in its own browser tab.')
+      : e.name === 'NotAllowedError' && local ? L('Tarayıcı, dosyadan açılan sayfaya kamera izni vermedi. Sayfayı https bir adresten aç.', 'The browser refused the camera for a local file. Open the page from an https address.')
+      : e.message === 'secure' ? L('Tarayıcı bu adreste kameraya izin vermiyor. Dosyayı bilgisayarda Chrome ile aç veya https bir siteye yükle.', 'The browser does not allow the camera at this address. Open it over https.')
+      : e.name === 'NotAllowedError' ? L('Kamera izni verilmedi. Adres çubuğundan izin verip tekrar dene.', 'Camera permission was denied. Allow it from the address bar and try again.')
+      : e.name === 'NotFoundError' ? L('Kamera bulunamadı.', 'No camera found.') : e.name === 'NotReadableError' ? L('Kamerayı başka bir uygulama kullanıyor.', 'Another app is using the camera.')
+      : L('El takibi yüklenemedi. ', 'Hand tracking could not load. ') + e.message);
+  }
+  b.disabled = false;
+};
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.().catch(() => {});
+addEventListener('keydown', e => { if (e.key === 'h') document.body.classList.toggle('clean'); });
+}
+</script></body></html>
