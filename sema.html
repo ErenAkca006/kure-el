@@ -200,7 +200,37 @@ cv.addEventListener('pointermove', e => { if (pts.has(e.pointerId)) { pts.set(e.
 for (const t of ['pointerup', 'pointercancel']) cv.addEventListener(t, e => { pts.delete(e.pointerId); point(); });
 
 /* El takibi: MediaPipe Hands. Görüntü cihazdan çıkmaz. */
-const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/';
+const PKG = '@mediapipe/hands@0.4.1675469240/';
+const SOURCES = ['https://cdn.jsdelivr.net/npm/' + PKG, 'https://unpkg.com/' + PKG];
+if (location.protocol !== 'file:') SOURCES.unshift(new URL('hands/', location.href).href);   // önce yandaki "hands" klasörü
+const FILES = [['hands.js', 46], ['hands.binarypb', 1], ['hands_solution_packed_assets_loader.js', 8], ['hands_solution_simd_wasm_bin.js', 276], ['hands_solution_packed_assets.data', 4327], ['hand_landmark_full.tflite', 5479], ['hands_solution_simd_wasm_bin.wasm', 6026]];
+const TOTAL = FILES.reduce((a, f) => a + f[1], 0) * 1000;
+async function download(base) {          // dosyaları önbelleğe alır, yüzdeyi gösterir
+  let got = 0;
+  for (const [f] of FILES) {
+    const ac = new AbortController(); let t = setTimeout(() => ac.abort(), 15000);
+    try {
+      const res = await fetch(base + f, {signal: ac.signal}); if (!res.ok) throw Error(f + ' (' + res.status + ')');
+      const rd = res.body.getReader();
+      for (;;) { const {done, value} = await rd.read(); if (done) break; got += value.length; clearTimeout(t); t = setTimeout(() => ac.abort(), 15000);
+        say('El takibi yükleniyor: %' + Math.min(99, Math.round(got / TOTAL * 100))); }
+    } catch (e) { throw Error(ac.signal.aborted ? f + ' (zaman aşımı)' : /\(\d+\)/.test(e.message) ? e.message : f + ' (bağlantı yok)'); }
+    finally { clearTimeout(t); }
+  }
+}
+async function prepare() {
+  const errs = [];
+  for (const base of SOURCES) {
+    try { await download(base); } catch (e) { console.warn(base, e); errs.push(new URL(base).hostname + ': ' + e.message); continue; }
+    if (!window.Hands) await load(base + 'hands.js');
+    const h = new Hands({locateFile: f => base + f});
+    h.setOptions({maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .6, minTrackingConfidence: .5});
+    h.onResults(onHands); say('El takibi başlatılıyor…');
+    await Promise.race([h.initialize(), new Promise((_, no) => setTimeout(() => no(Error('başlatma zaman aşımı')), 60000))]);
+    return h;
+  }
+  throw Error(errs.join(' | '));
+}
 const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
 const vid = $('vid'), pv = $('prev'), px = pv.getContext('2d');
 let hands, stream, running = false;
@@ -239,13 +269,7 @@ $('cam').onclick = async () => {
     say('Kamera izni bekleniyor…');
     stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'user', width: {ideal: 640}, height: {ideal: 480}}, audio: false});
     vid.srcObject = stream; await vid.play();
-    say('El takibi yükleniyor, ilk açılışta biraz sürebilir…');
-    if (!window.Hands) await load(CDN + 'hands.js');
-    if (!hands) {
-      const h = new Hands({locateFile: f => CDN + f});
-      h.setOptions({maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .6, minTrackingConfidence: .5});
-      h.onResults(onHands); await h.initialize(); hands = h;
-    }
+    if (!hands) hands = await prepare();
     running = true; pv.height = Math.round(pv.width * vid.videoHeight / vid.videoWidth); pv.style.display = 'block';
     b.textContent = 'Kamerayı kapat'; say('Elini kameraya göster.');
     loop().catch(e => { console.error(e); stop(); say('El takibi durdu. Kamerayı yeniden aç.'); });
@@ -257,7 +281,7 @@ $('cam').onclick = async () => {
       : e.message === 'secure' ? 'Tarayıcı bu adreste kameraya izin vermiyor. Dosyayı bilgisayarda Chrome ile aç veya https bir siteye yükle.'
       : e.name === 'NotAllowedError' ? 'Kamera izni verilmedi. Adres çubuğundan izin verip tekrar dene.'
       : e.name === 'NotFoundError' ? 'Kamera bulunamadı.' : e.name === 'NotReadableError' ? 'Kamerayı başka bir uygulama kullanıyor.'
-      : 'El takibi yüklenemedi. İnternet bağlantını kontrol edip tekrar dene.');
+      : 'El takibi yüklenemedi. ' + e.message);
   }
   b.disabled = false;
 };
